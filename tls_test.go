@@ -179,6 +179,7 @@ func TestHybridTLS(t *testing.T) {
 	serverConnection := <-serverConnAcceptResult
 	require.NoError(serverConnection.err)
 	require.Equal(client.mldsaPubKey.Bytes(), serverConnection.pk)
+	require.Equal(server.mldsaPubKey.Bytes(), conn.PeerPublicKey())
 	require.Equal(msg, reply)
 }
 
@@ -209,9 +210,10 @@ func TestHybridTLSRejectsInvalidSignature(t *testing.T) {
 	conn := client.dial(t, listener.Addr().String())
 	conn = NewAuthenticatedConnection(conn.Conn, wrongMessageCryptoOps{mldsaCryptoOps{client.mldsaPrivKey}})
 
-	_, err := conn.Write([]byte("hello"))
-	require.NoError(err)
+	// The server rejects the signature and closes the connection, so whether
+	// the write itself succeeds depends on timing.
+	_, _ = conn.Write([]byte("hello"))
 
-	err = <-accepted
+	err := <-accepted
 	require.ErrorContains(err, "failed to verify peer signature")
 }

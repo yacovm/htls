@@ -34,53 +34,59 @@ type CryptoOps interface {
 	PublicKeySize() int
 }
 
-// AuthenticatedConnection binds a signing key to a TLS session. Before the
-// first application bytes in each direction, the sender transmits its public
-// key followed by a signature over the session's exported keying material. Both
-// sides are expected to use the same public key and signature sizes. The
-// peer's signature is verified before any of its application bytes are read.
+// AuthenticatedConnection binds a signing key to a TLS session. Before any
+// application bytes are read or written, each side transmits its public key
+// followed by a signature over the session's exported keying material, and
+// verifies the peer's. Both sides are expected to use the same public key and
+// signature sizes.
 type AuthenticatedConnection struct {
 	*tls.Conn
 	cryptoOps CryptoOps
 
-	peerPublicKey []byte
+	// sendOnce and receiveOnce send our signature and receive the peer's
+	// exactly once, whichever of Read or Write comes first. Concurrent callers
+	// block until it's done, and all get the same result.
+	sendOnce    func() error
+	receiveOnce func() error
 
-	lock        sync.Mutex
-	sentMsg     bool
-	receivedMsg bool
-	// receiveErr is set if the peer's message couldn't be read or verified, so
-	// later reads fail rather than treat application bytes as a signature.
-	receiveErr error
+	lock          sync.Mutex
+	peerPublicKey []byte
 }
 
 // NewAuthenticatedConnection wraps [conn], signing and verifying with
 // [cryptoOps].
 func NewAuthenticatedConnection(conn *tls.Conn, cryptoOps CryptoOps) *AuthenticatedConnection {
-	return &AuthenticatedConnection{
+	ac := &AuthenticatedConnection{
 		Conn:      conn,
 		cryptoOps: cryptoOps,
 	}
+	ac.sendOnce = sync.OnceValue(ac.sendSignature)
+	ac.receiveOnce = sync.OnceValue(ac.receiveSignature)
+	return ac
 }
 
 func (ac *AuthenticatedConnection) Read(p []byte) (n int, err error) {
-	if ac.Conn.ConnectionState().Version != tls.VersionTLS13 {
-		return 0, fmt.Errorf("authenticated connection requires TLS 1.3")
-	}
-	if err := ac.receiveSignature(); err != nil {
+	if err := ac.authenticate(); err != nil {
 		return 0, err
 	}
 	return ac.Conn.Read(p)
 }
 
 func (ac *AuthenticatedConnection) Write(p []byte) (n int, err error) {
-	if ac.Conn.ConnectionState().Version != tls.VersionTLS13 {
-		return 0, fmt.Errorf("authenticated connection requires TLS 1.3")
-	}
-
-	if err := ac.sendSignature(); err != nil {
+	if err := ac.authenticate(); err != nil {
 		return 0, err
 	}
 	return ac.Conn.Write(p)
+}
+
+// authenticate sends our signature and then verifies the peer's, so no
+// application bytes are exchanged with an unauthenticated peer. Both sides
+// send before receiving, so they can't deadlock waiting for each other.
+func (ac *AuthenticatedConnection) authenticate() error {
+	if err := ac.sendOnce(); err != nil {
+		return err
+	}
+	return ac.receiveOnce()
 }
 
 // PeerPublicKey returns the public key received from the peer, or nil if it
@@ -100,16 +106,12 @@ func exportKeyingMaterial(conn *tls.Conn) ([]byte, error) {
 }
 
 func (ac *AuthenticatedConnection) sendSignature() error {
-	ac.lock.Lock()
-	if ac.sentMsg {
-		ac.lock.Unlock()
-		return nil
-	}
-	ac.lock.Unlock()
-
 	// Exporting keying material requires the handshake to have completed.
 	if err := ac.Conn.Handshake(); err != nil {
 		return err
+	}
+	if ac.Conn.ConnectionState().Version != tls.VersionTLS13 {
+		return fmt.Errorf("authenticated connection requires TLS 1.3")
 	}
 
 	ekm, err := exportKeyingMaterial(ac.Conn)
@@ -134,54 +136,32 @@ func (ac *AuthenticatedConnection) sendSignature() error {
 	msg = append(msg, publicKey...)
 	msg = append(msg, signature...)
 
-	if _, err := ac.Conn.Write(msg); err != nil {
-		return err
-	}
-
-	ac.lock.Lock()
-	defer ac.lock.Unlock()
-	ac.sentMsg = true
-	return nil
+	_, err = ac.Conn.Write(msg)
+	return err
 }
 
+// receiveSignature is only called after sendSignature succeeded, so the
+// handshake has completed.
 func (ac *AuthenticatedConnection) receiveSignature() error {
-	ac.lock.Lock()
-	if ac.receivedMsg || ac.receiveErr != nil {
-		ac.lock.Unlock()
-		return ac.receiveErr
-	}
-	ac.lock.Unlock()
-
 	publicKeySize := ac.cryptoOps.PublicKeySize()
 	msg := make([]byte, publicKeySize+ac.cryptoOps.SignatureSize())
 	if _, err := io.ReadFull(ac.Conn, msg); err != nil {
-		return ac.setReceiveErr(err)
+		return err
 	}
 	publicKey := msg[:publicKeySize:publicKeySize]
 	signature := msg[publicKeySize:]
 
-	// Reading the peer's message completes the handshake, so the keying
-	// material can be exported.
 	ekm, err := exportKeyingMaterial(ac.Conn)
 	if err != nil {
-		return ac.setReceiveErr(fmt.Errorf("failed to export keying material: %w", err))
+		return fmt.Errorf("failed to export keying material: %w", err)
 	}
 
 	if err := ac.cryptoOps.Verify(publicKey, ekm, signature); err != nil {
-		return ac.setReceiveErr(fmt.Errorf("failed to verify peer signature: %w", err))
+		return fmt.Errorf("failed to verify peer signature: %w", err)
 	}
 
 	ac.lock.Lock()
 	defer ac.lock.Unlock()
 	ac.peerPublicKey = publicKey
-	ac.receivedMsg = true
 	return nil
-}
-
-// setReceiveErr records [err] so later reads fail with it, and returns it.
-func (ac *AuthenticatedConnection) setReceiveErr(err error) error {
-	ac.lock.Lock()
-	defer ac.lock.Unlock()
-	ac.receiveErr = err
-	return err
 }
